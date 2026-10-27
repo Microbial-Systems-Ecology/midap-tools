@@ -33,6 +33,75 @@ def load_tracking_data(path, group, data_type:Literal["family_machine","mother_m
     
     return data
 
+# mm3 column names -> midap column names
+MM3_COLUMN_MAP = {
+    "label": "labelID",
+    "track_id": "trackID",
+    "lineage_id": "lineageID",
+    "track_id_d1": "trackID_d1",
+    "track_id_d2": "trackID_d2",
+    "track_id_mother": "trackID_mother",
+    "peak": "chamber",
+    "area_px2": "area",
+    "length_px": "major_axis_length",
+    "width_px": "minor_axis_length",
+    "centroid_x_px": "x",
+    "centroid_y_px": "y",
+    "bbox_y0": "edges_min_row",
+    "bbox_x0": "edges_min_col",
+    "bbox_y1": "edges_max_row",
+    "bbox_x1": "edges_max_col",
+    "mean_intensity": "intensity_mean",
+    "max_intensity": "intensity_max",
+    "min_intensity": "intensity_min",
+}
+
+def mm3_position_name(fov) -> str:
+    return f"pos{int(fov)}"
+
+def load_mm3_phase_data(file_path: str, positions=None) -> dict:
+    """
+    Loads a combined mm3 phase tracking csv (all fovs and peaks in a single file) and splits it into
+    one DataFrame per position (fov). Column names are mapped to midap conventions (see MM3_COLUMN_MAP),
+    "peak" becomes "chamber". trackIDs restart in each chamber, so chambers are fused per position
+    (as for mother_machine data), keeping the original id in "trackID_chamber".
+
+    Args:
+        file_path (str): path to the combined csv file
+        positions (list[str], optional): position names (pos<fov>) to keep. Defaults to all fovs.
+
+    Returns:
+        dict: position name -> pd.DataFrame
+    """
+    if not os.path.isfile(file_path):
+        raise FileNotFoundError(f"mm3 phase measurement file {file_path} does not exist!")
+    data = pd.read_csv(file_path)
+    missing = [c for c in ["fov", "peak", "frame", "track_id"] if c not in data.columns]
+    if missing:
+        raise KeyError(f"mm3 phase measurement file {file_path} is missing required columns {missing}")
+    data = data.rename(columns=MM3_COLUMN_MAP)
+
+    result = {}
+    for fov, df_fov in data.groupby("fov", sort=True):
+        p = mm3_position_name(fov)
+        if positions is not None and p not in positions:
+            continue
+        df_fov = df_fov.copy()
+        df_fov["trackID_chamber"] = df_fov["trackID"]
+        df_list = [df.copy() for _, df in df_fov.groupby("chamber", sort=True)]
+        df_pos = fuse_track_output(df_list)
+        track_frames = df_pos.groupby("trackID")["frame"]
+        df_pos["first_frame"] = track_frames.transform("min")
+        df_pos["last_frame"] = track_frames.transform("max")
+        df_pos.insert(0, "globalID", np.arange(1, len(df_pos) + 1))
+        result[p] = df_pos
+
+    if positions is not None:
+        not_found = [p for p in positions if p not in result]
+        if not_found:
+            raise KeyError(f"positions {not_found} not found in {file_path}. available fovs: {sorted(data['fov'].unique())}")
+    return result
+
 def load_segmentations_h5(path, group, binary = True):
     res_path = os.path.join(path,group, "track_output","segmentations*.h5")
     res_path = glob.glob(res_path)

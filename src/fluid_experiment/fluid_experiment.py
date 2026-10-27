@@ -29,7 +29,7 @@ from plotting.result_plots import summary_plot
 from report.data_summary import data_summary
 from mutate.fuse import fuse_track_output
 from mutate.filter import filter_by_column, filter_by_segment_shape_parallel
-from mutate.load import load_tracking_data, load_segmentations_h5, load_tracking_h5, save_segmentations_h5, save_tracking_data, load_cut_im_stack
+from mutate.load import load_tracking_data, load_mm3_phase_data, load_segmentations_h5, load_tracking_h5, save_segmentations_h5, save_tracking_data, load_cut_im_stack
 from mutate.combine_channels import multichannel_set_operations, get_intensity_from_bitmap
 from mutate.offset import apply_frame_offset as _apply_frame_offset
 from mutate.align import cut_to_frame_range as _cut_to_frame_range
@@ -70,6 +70,8 @@ class FluidExperiment:
         create_metadata_template(path, overwrite): Creates and exports a metadata template as a CSV file.
         load_metadata_template(path): Loads metadata from a CSV file.
         fuse(other): Fuses the current `FluidExperiment` with another `FluidExperiment`.
+        fuse_color_channels(other): Adds the color channels of another `FluidExperiment` with identical positions to the current one.
+        concat_color_channels(new_channel, used_channels): Stacks the data of multiple color channels into a new channel, keeping track / lineage IDs unique.
         rename_color_channel(...): Renames a color channel in the experiment data.
         rename_position(...): Renames a position in the experiment data.
         rename_data_column(...): Renames a data column in the experiment data.
@@ -149,7 +151,7 @@ class FluidExperiment:
                  color_channels: Union[str, List[str]] = None, 
                  positions: Union[str, List[str]] = None, 
                  name: str = "experiment",
-                 data_type: Literal["family_machine","mother_machine"] = "family_machine"):
+                 data_type: Literal["family_machine","mother_machine","mm3_phase"] = "family_machine"):
         """
         Initializes the data structure for fluid experiment data organized by position and color channel.
         This constructor scans a given directory path to identify experimental data, optionally filters by 
@@ -164,10 +166,16 @@ class FluidExperiment:
                 all subdirectories in `path` will be considered as positions. Defaults to None.
             name (str, optional): A name for the experiment. Used for identification or metadata purposes. 
                 Defaults to "experiment".
-            data_type (str): what type of data is loaded? supporte "family_machine" or "mother_machine". default is "family_machine"
+            data_type (str): what type of data is loaded? supporte "family_machine", "mother_machine" or "mm3_phase". default is "family_machine".
+                For "mm3_phase", `path` is a single combined csv (all fovs / peaks). Each fov becomes a position
+                (named pos<fov>), the only color channel is "phase" and `color_channels` is ignored.
         """
         self.path = path
-        
+
+        if data_type == "mm3_phase":
+            self._init_mm3_phase(path, positions, name)
+            return
+
         if positions is None:
             self.positions = [
             os.path.basename(f.path)
@@ -207,7 +215,32 @@ class FluidExperiment:
                 
         if not self.unequal_lengths:
             print(f"Successfully loaded data with consistent number of frames: {self.n_frames}")
-    
+
+    def _init_mm3_phase(self, path, positions, name):
+        """Initializes the experiment from a single combined mm3 phase csv (one position per fov, single "phase" channel)."""
+        print("Loading from mm3 phase data (mother machine). Multiple operations will not be supported (plot_frame / spatial maps, densities and more)")
+        selected = self._save_select(positions) if positions is not None else None
+        position_data = load_mm3_phase_data(path, selected)
+
+        self.positions = sort_folder_names(list(position_data.keys()))
+        self.color_channels = ["phase"]
+        self.data = {}
+        self.filter_history = {}
+        self.file_paths = {}
+        self.metadata = None
+        self.name = name
+        self.data_type = "mm3_phase"
+        for p in self.positions:
+            print(f"Loading sample at position {p} for color channel phase")
+            self.data[p] = {"phase": position_data[p]}
+            self.file_paths[p] = path
+            self.filter_history[p] = {"phase": []}
+
+        self._update_information()
+
+        if not self.unequal_lengths:
+            print(f"Successfully loaded data with consistent number of frames: {self.n_frames}")
+
     @classmethod
     def from_copy(cls, other):
         """Create a copy of an existing FluidExperiment without reloading from disk."""
@@ -766,9 +799,76 @@ class FluidExperiment:
         elif other.metadata is not None:
             print("Existing FluidExperiment does not contain metadata. Resetting metadata for fused object")
 
-        self._update_information()   
-        
-    def rename_color_channel(self, 
+        self._update_information()
+
+    def fuse_color_channels(self, other):
+        """
+        Fuse the color channels of another FluidExperiment into the current one (channel-wise counterpart of `fuse`).
+        Both experiments must contain exactly the same positions and must not share any color channel names.
+        Metadata and file paths of the current experiment are kept.
+
+        Args:
+            other (FluidExperiment): The FluidExperiment whose color channels are added to the current one.
+
+        Returns:
+            None: The current FluidExperiment is updated with the color channels of the second experiment.
+        """
+        if not isinstance(other, FluidExperiment):
+            raise TypeError("The input must be an instance of FluidExperiment.")
+        if set(self.positions) != set(other.positions):
+            raise ValueError(
+                "The positions of the two experiments are not identical. "
+                f"self.positions: {self.positions}, other.positions: {other.positions}"
+            )
+        shared = set(self.color_channels) & set(other.color_channels)
+        if shared:
+            raise ValueError(f"Color channels {sorted(shared)} exist in both experiments. Rename them before fusing.")
+
+        for p in self.positions:
+            for c in other.color_channels:
+                print(f"Adding color channel {c} to position {p}")
+                self.data[p][c] = other.data[p][c].copy()
+                self.filter_history[p][c] = copy.deepcopy(other.filter_history[p][c])
+        self.color_channels.extend(other.color_channels)
+        self._update_information()
+
+    def concat_color_channels(self,
+                              new_channel: str,
+                              used_channels: List[str]):
+        """
+        Concatenates the data of multiple color channels into a new channel (in memory only, no files are written).
+        Rows of all used channels are stacked per position. trackID, lineageID, trackID_d1, trackID_d2 and trackID_mother
+        are offset with `fuse_track_output` so they stay unique across the concatenated channels. globalID is regenerated.
+        Useful to combine data that was split in multiple parts (i.e top and bottom half of a mother machine chip).
+
+        Args:
+            new_channel (str): The name for the new channel to be created.
+            used_channels ([str]): The color channels to concatenate (in this order).
+
+        Raises:
+            KeyError: If the new channel name already exists or a used channel does not exist.
+
+        Returns:
+            None: The function updates the experiment data with the new channel.
+        """
+        used_channels = self._save_select(used_channels)
+        if new_channel in self.color_channels:
+            raise KeyError(f"The selected name for new channel {new_channel} already exists in experiment! Use a unique name")
+        missing = [c for c in used_channels if c not in self.color_channels]
+        if missing:
+            raise KeyError(f"Color channels {missing} do not exist in experiment")
+
+        for p in self.positions:
+            print(f"Concatenating color channels {used_channels} into {new_channel} for position {p}")
+            df = fuse_track_output([self.data[p][c] for c in used_channels])
+            if "globalID" in df.columns:
+                df["globalID"] = np.arange(1, len(df) + 1)
+            self.data[p][new_channel] = df
+            self.filter_history[p][new_channel] = []
+        self.color_channels.append(new_channel)
+        self._update_information()
+
+    def rename_color_channel(self,
                              old_name: str, 
                              new_name: str):
         """

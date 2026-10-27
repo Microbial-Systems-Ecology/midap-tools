@@ -2,6 +2,12 @@
 
 ## v1.3.0.9000 (dev)
 
+- Implemented `concat_color_channels(new_channel, used_channels)`: stacks the rows of multiple color channels into a new channel per position (in memory only). `trackID`, `lineageID`, `trackID_d1`, `trackID_d2` and `trackID_mother` are offset via `fuse_track_output` so they stay unique; `globalID` is regenerated. Useful to combine split data such as the top and bottom half of a mother machine chip.
+
+- Implemented `fuse_color_channels(other)`: channel-wise counterpart of `fuse`. Adds all color channels of another `FluidExperiment` with identical positions to the current one (e.g. to combine a midap fluorescence channel with mm3 phase data of the same chambers). Raises if positions differ or channel names collide; metadata and file paths of the current experiment are kept.
+
+- Implemented `data_type="mm3_phase"` for `FluidExperiment(...)`: loads a single combined mm3 measurement csv (all fovs and peaks in one file). Each `fov` becomes a position (`pos<fov>`), the only color channel is `phase`. mm3 columns are renamed to midap conventions (`track_id` → `trackID`, `peak` → `chamber`, `area_px2` → `area`, ...), chambers are fused per position as for `mother_machine` data (original id kept in `trackID_chamber`), and `first_frame` / `last_frame` / `globalID` are added. Underlying function `load_mm3_phase_data` lives in `mutate/load.py`.
+
 - Implemented `calculate_lag_time(boundary_time, frame_column, id_column, lineage_column, lag_time_column, agg, allow_negative)`: adds a `lag_time` column to every track — the difference between its actual cycle duration and the per-lineage reference derived from baseline tracks (those ending before `boundary_time`). All tracks receive a value; baseline tracks scatter around 0 (exactly zero in aggregate with `agg="mean"`). Tracks whose lineage has no baseline data receive NaN. Underlying pure function `compute_lag_time` lives in `analysis/life_cycle.py`.
 - Implemented `calculate_grouped_rank(group_columns, value_column, rank_column, ascending)`: ranks rows within each group (e.g. by x-position within each frame/chamber) and broadcasts integer ranks as a new column.
 - Implemented `calculate_grouped_metric(group_columns, value_column, mode, metric_column)`: computes a group-level summary (min/max/mean/median/sd) and broadcasts it as a new column. Both methods are also available as standalone analysis functions (`grouped_rank`, `grouped_metric` in `analysis/grouped_analyses.py`) callable via `calculate_dataframe_operation`.
